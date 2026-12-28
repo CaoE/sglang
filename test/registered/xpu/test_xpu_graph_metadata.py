@@ -140,6 +140,52 @@ class TestXPUGraphMetadata(CustomTestCase):
         self.assertEqual(backend._decode_layer_shapes, ((128, 127, True),))
         self.assertEqual(backend._tree_sliding_windows, (127,))
 
+    def test_legacy_full_prefill_allocates_query_and_output_guard_rows(self):
+        attn = RadixAttention(
+            num_heads=8,
+            head_dim=128,
+            scaling=1.0,
+            num_kv_heads=8,
+            layer_id=0,
+        )
+        model = torch.nn.ModuleList([attn])
+        backend = _make_xpu_attention_backend(model=model)
+        backend.model_runner.model_config.dtype = torch.bfloat16
+
+        with patch(
+            "sglang.srt.layers.attention.xpu_backend._kernel_get_decode_context_tier_limits",
+            None,
+        ):
+            backend.init_prefill_cuda_graph_state(max_num_tokens=64, max_req_slots=4)
+
+        q_buffer, out_buffer = backend._full_cg_prefill_out_buffers[id(attn)]
+        self.assertEqual(tuple(q_buffer.shape), (65, 8, 128))
+        self.assertEqual(tuple(out_buffer.shape), (65, 8, 128))
+        self.assertIsNot(q_buffer, out_buffer)
+
+        metadata = SimpleNamespace()
+        backend.full_cg_prefill_metadata = metadata
+        backend.forward_metadata = metadata
+        q = torch.ones((64, 8, 128), dtype=torch.bfloat16)
+        guarded_q, guarded_out = backend._legacy_full_cg_prefill_q_out(q, attn)
+        self.assertEqual(tuple(guarded_q.shape), tuple(q.shape))
+        self.assertEqual(tuple(guarded_out.shape), tuple(q.shape))
+        self.assertTrue(torch.equal(guarded_q, q))
+        self.assertTrue(torch.all(q_buffer[64] == 0).item())
+
+        backend.forward_metadata = SimpleNamespace()
+        self.assertIsNone(backend._legacy_full_cg_prefill_q_out(q, attn))
+
+        modern_backend = _make_xpu_attention_backend(model=model)
+        with patch(
+            "sglang.srt.layers.attention.xpu_backend._kernel_get_decode_context_tier_limits",
+            return_value=(),
+        ):
+            modern_backend.init_prefill_cuda_graph_state(
+                max_num_tokens=64, max_req_slots=4
+            )
+        self.assertEqual(modern_backend._full_cg_prefill_out_buffers, {})
+
     def test_full_prefill_swa_page_table_with_multi_token_page_size_and_boundary_masking(
         self,
     ):
@@ -449,6 +495,9 @@ class TestXPUGraphMetadata(CustomTestCase):
             scaling=0.25,
             logit_cap=0.0,
         )
+        guard_q = torch.empty((33, 1, 16), dtype=torch.float32)
+        guard_out = torch.empty_like(guard_q)
+        backend._full_cg_prefill_out_buffers = {id(layer): (guard_q, guard_out)}
         forward_batch.forward_mode = SimpleNamespace(is_target_verify=lambda: False)
         forward_batch._attn_output = None
         captured = {}
@@ -470,6 +519,8 @@ class TestXPUGraphMetadata(CustomTestCase):
                 save_kv_cache=False,
             )
         self.assertEqual(captured["max_seqlen_k"], override_max_context)
+        self.assertEqual(tuple(captured["out"].shape), (32, 1, 16))
+        self.assertEqual(captured["q"].data_ptr(), guard_q.data_ptr())
 
     def test_xpu_attention_backend_max_context_capabilities(self):
         """Verify that XPUAttentionBackend declares prefill max context capability,

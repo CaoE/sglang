@@ -384,6 +384,12 @@ class XPUAttentionBackend(AttentionBackend):
         ), "Sliding window and cross attention are not supported together"
 
         self.forward_metadata: FlashAttentionMetadata = None
+        self._full_cg_prefill_out_buffers: dict[
+            int, tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        self._retired_full_cg_prefill_out_buffers: list[
+            tuple[torch.Tensor, torch.Tensor]
+        ] = []
         # extra metadata for handling speculative decoding topk > 1, extended draft decode and verify
         self.forward_metadata_spec_decode_expand: FlashAttentionMetadata = None
         self.num_attention_heads = (
@@ -761,6 +767,85 @@ class XPUAttentionBackend(AttentionBackend):
             self.workspace_prefill = torch.empty(
                 size, device=self.device, dtype=torch.uint8
             )
+
+    def _init_legacy_full_cg_prefill_out_buffers(self, max_num_tokens: int) -> None:
+        """Allocate Q/O guard rows for kernels predating the zero-slot fix.
+
+        Buffers are per RadixAttention layer so a caller retaining one layer's
+        output cannot observe it being overwritten by another attention call.
+        """
+        if _kernel_get_decode_context_tier_limits is not None or self.use_mla:
+            return
+
+        dtype = self.model_runner.model_config.dtype
+        if not isinstance(dtype, torch.dtype):
+            raise TypeError(
+                "XPU full-prefill output guards require a resolved model dtype"
+            )
+
+        for layer in self.model_runner.model.modules():
+            if not isinstance(layer, RadixAttention):
+                continue
+
+            key = id(layer)
+            rows = max_num_tokens + 1
+            existing = self._full_cg_prefill_out_buffers.get(key)
+            if (
+                existing is not None
+                and existing[0].shape[0] >= rows
+                and existing[0].shape[1:] == (layer.tp_q_head_num, layer.head_dim)
+                and existing[1].shape[1:] == (layer.tp_q_head_num, layer.v_head_dim)
+                and existing[0].dtype == dtype
+                and existing[1].dtype == dtype
+            ):
+                continue
+            if existing is not None:
+                self._retired_full_cg_prefill_out_buffers.append(existing)
+
+            self._full_cg_prefill_out_buffers[key] = (
+                torch.empty(
+                    (rows, layer.tp_q_head_num, layer.head_dim),
+                    dtype=dtype,
+                    device=self.device,
+                ),
+                torch.empty(
+                    (rows, layer.tp_q_head_num, layer.v_head_dim),
+                    dtype=dtype,
+                    device=self.device,
+                ),
+            )
+
+    def _legacy_full_cg_prefill_q_out(
+        self, q: torch.Tensor, layer: RadixAttention
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        metadata = getattr(self, "full_cg_prefill_metadata", None)
+        if (
+            _kernel_get_decode_context_tier_limits is not None
+            or metadata is None
+            or self.forward_metadata is not metadata
+        ):
+            return None
+
+        buffers = self._full_cg_prefill_out_buffers.get(id(layer))
+        if buffers is None:
+            raise RuntimeError(
+                "Legacy XPU full-prefill graph is missing its preallocated "
+                "query/output guard buffers."
+            )
+        q_buffer, out_buffer = buffers
+        if (
+            q.shape[0] + 1 > q_buffer.shape[0]
+            or tuple(q.shape[1:]) != tuple(q_buffer.shape[1:])
+            or q.dtype != q_buffer.dtype
+        ):
+            raise RuntimeError(
+                "Legacy XPU full-prefill query does not fit its captured "
+                "query/output guard buffers."
+            )
+
+        q_buffer[: q.shape[0]].copy_(q)
+        q_buffer[q.shape[0]].zero_()
+        return q_buffer[: q.shape[0]], out_buffer[: q.shape[0]]
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Initialize forward metadata hence all layers in the forward pass can reuse it."""
@@ -1266,8 +1351,19 @@ class XPUAttentionBackend(AttentionBackend):
                 )
                 return o.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
+            q_for_kernel = q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim)
+            legacy_q_out = self._legacy_full_cg_prefill_q_out(q_for_kernel, layer)
+            if legacy_q_out is not None:
+                q_for_kernel, out = legacy_q_out
+            elif forward_batch._attn_output is not None:
+                out = forward_batch._attn_output.view(
+                    -1, layer.tp_q_head_num, layer.v_head_dim
+                )
+            else:
+                out = None
+
             o = flash_attn_with_kvcache(
-                q=q.contiguous().view(-1, layer.tp_q_head_num, layer.head_dim),
+                q=q_for_kernel,
                 k_cache=key_cache,
                 v_cache=value_cache,
                 page_table=page_table,
@@ -1289,21 +1385,7 @@ class XPUAttentionBackend(AttentionBackend):
                 ),
                 k_descale=k_descale,
                 v_descale=v_descale,
-                # `out` is injected via out_kwargs only on the graph path (buffer
-                # present); the eager path omits it for flash_attn
-                # builds that lack the kwarg. Piecewise XPU graph for prefill
-                # pre-allocates this fixed-address output buffer so graph replay
-                # writes to the same storage; radix_attention sets it only on the
-                # graph path, None on the eager path.
-                **(
-                    {
-                        "out": forward_batch._attn_output.view(
-                            -1, layer.tp_q_head_num, layer.v_head_dim
-                        )
-                    }
-                    if forward_batch._attn_output is not None
-                    else {}
-                ),
+                **({"out": out} if out is not None else {}),
                 **kwargs,
             )
         else:
@@ -2392,6 +2474,11 @@ class XPUAttentionBackend(AttentionBackend):
         self._ensure_mla_prefill_workspace(
             max(max_req_slots, self.req_to_token.shape[0])
         )
+        # sglang-kernel-xpu <= 0.9.0 (before #641) can route zero-length
+        # request slots through decode and access Q/O at total_q. Keep one
+        # addressable guard row until the minimum dependency includes #641
+        # (>= 0.10.0).
+        self._init_legacy_full_cg_prefill_out_buffers(max_num_tokens)
 
     def _spec_query_kv_offsets(
         self,
